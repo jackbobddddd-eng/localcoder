@@ -8,7 +8,7 @@ tool if you prefer a terminal. Same engine, same model, same promise.
 
 ## The app
 
-Download `LocalCoder.dmg` from [Releases](../../releases), open it, drag
+Download **[LocalCoder.dmg](https://github.com/jackbobddddd-eng/localcoder/releases/download/v1.0/LocalCoder.dmg)**, open it, drag
 **LocalCoder** onto Applications, and double-click it.
 
 Then it does everything itself:
