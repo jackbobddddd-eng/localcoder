@@ -82,6 +82,18 @@ localcoder --model qwen2.5-coder:14b    # 9 GB, better, needs 24 GB RAM
 - Touch a file outside the folder you started it in.
 - Run a command without asking, unless you pass `--yes`.
 
+## Test
+
+```sh
+python3 tests/test-localcoder.py
+```
+
+19 checks, no model needed: that writes resolve inside the project and are
+refused outside it, that `.env` / `id_rsa` / `*.pem` are never read or sent,
+that context picks the relevant file, that file blocks parse, that the test
+runner is detected per project type, and that the only host in the source is
+`127.0.0.1:11434`.
+
 ## Licence
 
 MIT.
