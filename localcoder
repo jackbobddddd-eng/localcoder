@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+"""localcoder — a coding assistant that runs entirely on this Mac.
+
+It talks to Ollama on 127.0.0.1:11434 and to nothing else. The model does the
+thinking; this file is the harness around it:
+
+  ask     one question about the folder
+  edit    change one file, showing the diff before writing
+  test    run the project's tests, feed failures back, repeat
+  chat    a session where the model can read and write files with your say-so
+
+The harness is deliberately conservative. It reads only inside the folder you
+started it in, writes only after showing you the diff, and runs a command only
+when you allow it.
+"""
+
+import argparse
+import difflib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+OLLAMA = "http://127.0.0.1:11434"
+DEFAULT_MODEL = "qwen2.5-coder:7b"
+MODEL_FILE = Path.home() / ".local" / "bin" / ".localcoder-model"
+
+# Never read or send these, even when asked: they are credentials or noise.
+SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
+             "dist", "build", ".build", ".next", "target", ".mypy_cache"}
+SKIP_FILES = {".DS_Store", "package-lock.json", "yarn.lock", "poetry.lock"}
+SECRET_HINTS = ("secret", "credential", ".env", "id_rsa", ".pem", ".key")
+
+MAX_FILE_BYTES = 200_000
+MAX_CONTEXT_BYTES = 120_000
+
+
+class C:
+    on = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+    @staticmethod
+    def w(code, s):
+        return f"\033[{code}m{s}\033[0m" if C.on else s
+
+    bold = staticmethod(lambda s: C.w("1", s))
+    dim = staticmethod(lambda s: C.w("2", s))
+    red = staticmethod(lambda s: C.w("31", s))
+    green = staticmethod(lambda s: C.w("32", s))
+    yellow = staticmethod(lambda s: C.w("33", s))
+    cyan = staticmethod(lambda s: C.w("36", s))
+
+
+# --------------------------------------------------------------------------
+# Ollama
+# --------------------------------------------------------------------------
+
+def ollama_up():
+    try:
+        urllib.request.urlopen(f"{OLLAMA}/api/tags", timeout=3).read()
+        return True
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def models():
+    try:
+        data = json.load(urllib.request.urlopen(f"{OLLAMA}/api/tags", timeout=5))
+        return [m["name"] for m in data.get("models", [])]
+    except Exception:
+        return []
+
+
+def pick_model(explicit=None):
+    if explicit:
+        return explicit
+    if MODEL_FILE.exists():
+        name = MODEL_FILE.read_text().strip()
+        if name:
+            return name
+    available = models()
+    for candidate in (DEFAULT_MODEL, "qwen2.5-coder:1.5b",
+                      "qwen2.5-coder:14b", "llama3.2"):
+        if candidate in available:
+            return candidate
+    return available[0] if available else DEFAULT_MODEL
+
+
+def generate(model, prompt, system=None, stream=True, temperature=0.2):
+    """One completion, streamed to the terminal."""
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "stream": stream,
+        "options": {"temperature": temperature, "num_ctx": 8192},
+    }
+    if system:
+        payload["system"] = system
+
+    req = urllib.request.Request(
+        f"{OLLAMA}/api/generate",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"})
+
+    out = []
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            for raw in r:
+                if not raw.strip():
+                    continue
+                try:
+                    chunk = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                piece = chunk.get("response", "")
+                if piece:
+                    out.append(piece)
+                    if stream:
+                        sys.stdout.write(piece)
+                        sys.stdout.flush()
+                if chunk.get("done"):
+                    break
+    except urllib.error.URLError as exc:
+        print(C.red(f"\ncannot reach Ollama at {OLLAMA}: {exc.reason}"))
+        print(C.dim("  start it with:  ollama serve"))
+        raise SystemExit(1)
+    if stream:
+        print()
+    return "".join(out)
+
+
+SYSTEM = """You are localcoder, a coding assistant running on the user's own Mac.
+
+Rules you must follow:
+- Answer with code and short explanations. No filler, no praise, no apologies.
+- When you write a file, output the complete file inside a fenced block and
+  put the path on the line above it as:  ### FILE: path/to/file
+- Do not invent APIs. If you are unsure of a library's interface, say so.
+- Prefer the standard library. Add a dependency only when it clearly earns it.
+- If the request is ambiguous, make the most reasonable choice and say which
+  one you made in one line.
+"""
+
+
+# --------------------------------------------------------------------------
+# file context
+# --------------------------------------------------------------------------
+
+def is_secret(path: Path):
+    name = path.name.lower()
+    return any(h in name for h in SECRET_HINTS)
+
+
+def walk(root: Path, limit=400):
+    """Files in the folder, skipping the noise and anything secret."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+        for name in filenames:
+            p = Path(dirpath) / name
+            if name in SKIP_FILES or is_secret(p):
+                continue
+            try:
+                if p.stat().st_size > MAX_FILE_BYTES:
+                    continue
+            except OSError:
+                continue
+            found.append(p)
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def read_text(path: Path):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def context_for(root: Path, question: str, budget=MAX_CONTEXT_BYTES):
+    """The files most likely to matter, by name overlap and size.
+
+    A real retriever would embed and search; this scores filenames and a light
+    scan of contents, which is enough for one folder and costs no memory.
+    """
+    words = {w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", question)}
+    scored = []
+    for p in walk(root):
+        rel = str(p.relative_to(root))
+        text = read_text(p)
+        if text is None:
+            continue
+        score = 0
+        lowered = rel.lower()
+        for w in words:
+            if w in lowered:
+                score += 10
+            score += min(text.lower().count(w), 5)
+        if p.suffix in (".py", ".js", ".ts", ".swift", ".go", ".rs", ".c", ".h"):
+            score += 3
+        if p.name.lower() in ("readme.md", "package.json", "pyproject.toml"):
+            score += 2
+        scored.append((score, rel, text))
+
+    scored.sort(key=lambda t: -t[0])
+    out = []
+    used = 0
+    for score, rel, text in scored:
+        if score <= 0 and out:
+            continue
+        chunk = f"\n### FILE: {rel}\n```\n{text[:12000]}\n```\n"
+        if used + len(chunk) > budget:
+            continue
+        out.append(chunk)
+        used += len(chunk)
+        if used >= budget * 0.9:
+            break
+    return "".join(out), [r for _, r, _ in scored[:len(out)]]
+
+
+# --------------------------------------------------------------------------
+# writing files
+# --------------------------------------------------------------------------
+
+FILE_BLOCK = re.compile(r"### FILE:\s*(\S+)\s*\n```[a-zA-Z0-9_+-]*\n(.*?)```",
+                        re.DOTALL)
+
+
+def safe_path(root: Path, rel: str):
+    """Resolve inside the project, refusing to escape it."""
+    target = (root / rel).resolve()
+    try:
+        target.relative_to(root.resolve())
+    except ValueError:
+        return None
+    if is_secret(target):
+        return None
+    return target
+
+
+def show_diff(path: Path, new_text: str):
+    old = read_text(path) or ""
+    diff = list(difflib.unified_diff(
+        old.splitlines(keepends=True), new_text.splitlines(keepends=True),
+        fromfile=f"a/{path.name}", tofile=f"b/{path.name}"))
+    for line in diff:
+        line = line.rstrip("\n")
+        if line.startswith("+++") or line.startswith("---"):
+            print(C.bold(line))
+        elif line.startswith("+"):
+            print(C.green(line))
+        elif line.startswith("-"):
+            print(C.red(line))
+        elif line.startswith("@@"):
+            print(C.cyan(line))
+        else:
+            print(line)
+
+
+def apply_blocks(root: Path, reply: str, assume_yes=False):
+    written = []
+    for rel, body in FILE_BLOCK.findall(reply):
+        target = safe_path(root, rel)
+        if target is None:
+            print(C.yellow(f"  skipped {rel}: outside the project or looks secret"))
+            continue
+        print()
+        print(C.bold(f"  {rel}"))
+        show_diff(target, body)
+        print()
+        if not assume_yes:
+            answer = input(C.yellow("  write this file? [y/N] ")).strip().lower()
+            if answer not in ("y", "yes"):
+                print(C.dim("  skipped"))
+                continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body)
+        written.append(str(target.relative_to(root)))
+        print(C.green(f"  wrote {rel}"))
+    return written
+
+
+# --------------------------------------------------------------------------
+# commands
+# --------------------------------------------------------------------------
+
+def cmd_ask(args):
+    root = Path.cwd()
+    model = pick_model(args.model)
+    ctx, files = context_for(root, args.question)
+    if files:
+        print(C.dim(f"  reading {len(files)} file(s): {', '.join(files[:6])}"
+                    + (" …" if len(files) > 6 else "")))
+    prompt = (f"Project files:\n{ctx}\n\nQuestion: {args.question}\n\n"
+              "Answer with code where code is the answer. Keep it short.")
+    generate(model, prompt, SYSTEM)
+    return 0
+
+
+def cmd_edit(args):
+    root = Path.cwd()
+    model = pick_model(args.model)
+    target = safe_path(root, args.file)
+    if target is None:
+        print(C.red(f"{args.file} is outside this project or looks secret"))
+        return 1
+    current = read_text(target)
+    if current is None:
+        print(C.red(f"cannot read {args.file}"))
+        return 1
+
+    prompt = (f"### FILE: {args.file}\n```\n{current}\n```\n\n"
+              f"Change requested: {args.instruction}\n\n"
+              "Return the complete changed file in a single ### FILE block. "
+              "Keep everything else exactly as it is.")
+    reply = generate(model, prompt, SYSTEM, stream=False)
+    written = apply_blocks(root, reply, assume_yes=args.yes)
+    if not written:
+        print(C.dim("  no file was written"))
+        return 1
+    return 0
+
+
+def detect_test_command(root: Path):
+    if (root / "package.json").exists():
+        try:
+            data = json.loads((root / "package.json").read_text())
+            if "test" in data.get("scripts", {}):
+                return ["npm", "test", "--silent"]
+        except (json.JSONDecodeError, OSError):
+            pass
+    if (root / "pytest.ini").exists() or (root / "tests").exists() \
+            or (root / "pyproject.toml").exists():
+        return [sys.executable, "-m", "pytest", "-q"]
+    if (root / "Package.swift").exists():
+        return ["swift", "test"]
+    if (root / "Cargo.toml").exists():
+        return ["cargo", "test", "--quiet"]
+    if (root / "go.mod").exists():
+        return ["go", "test", "./..."]
+    return None
+
+
+def run_tests(cmd, root):
+    try:
+        proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True,
+                              timeout=600)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        return None, str(exc)
+    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+
+
+def cmd_test(args):
+    root = Path.cwd()
+    model = pick_model(args.model)
+    cmd = detect_test_command(root)
+    if not cmd:
+        print(C.red("  no test runner found (looked for pytest, npm, swift, "
+                    "cargo, go)"))
+        return 1
+    print(C.dim(f"  running: {' '.join(cmd)}"))
+
+    rounds = 0
+    while rounds <= args.rounds:
+        code, output = run_tests(cmd, root)
+        if code is None:
+            print(C.red(f"  {output}"))
+            return 1
+        if code == 0:
+            print(C.green(f"  tests pass ({rounds} fix round(s))"))
+            return 0
+        print(C.red(f"  tests failed (exit {code})"))
+        tail = output[-6000:]
+        print(C.dim(tail[-1500:]))
+
+        # ask the model to fix it, with the failing output in front of it
+        files = {p for p in re.findall(r"([\w./-]+\.\w+):\d+", tail)}
+        ctx = []
+        used = 0
+        for rel in files:
+            target = safe_path(root, rel)
+            if target is None or not target.exists():
+                continue
+            text = read_text(target) or ""
+            chunk = f"\n### FILE: {rel}\n```\n{text[:12000]}\n```\n"
+            if used + len(chunk) > MAX_CONTEXT_BYTES:
+                break
+            ctx.append(chunk)
+            used += len(chunk)
+
+        prompt = ("".join(ctx) + f"\n\nThese tests fail:\n```\n{tail}\n```\n\n"
+                  "Fix the cause, not the test. Return each changed file "
+                  "complete in a ### FILE block.")
+        reply = generate(model, prompt, SYSTEM, stream=False)
+        written = apply_blocks(root, reply, assume_yes=args.yes)
+        if not written:
+            print(C.dim("  the model proposed no change; stopping"))
+            return 1
+        rounds += 1
+
+    print(C.yellow(f"  still failing after {args.rounds} round(s)"))
+    return 1
+
+
+def cmd_chat(args):
+    root = Path.cwd()
+    model = pick_model(args.model)
+    print()
+    print(C.bold("localcoder") + C.dim(f"  {model}  ·  {root}"))
+    print(C.dim("  /read <file>   put a file in context"))
+    print(C.dim("  /write         write any files the last answer proposed"))
+    print(C.dim("  /run <cmd>     run a command (asks first)"))
+    print(C.dim("  /quit"))
+    print()
+    history = []
+    last_reply = ""
+
+    while True:
+        try:
+            line = input(C.cyan("> ")).strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not line:
+            continue
+        if line in ("/quit", "/exit"):
+            return 0
+        if line.startswith("/read "):
+            rel = line[6:].strip()
+            target = safe_path(root, rel)
+            if target is None or not target.exists():
+                print(C.red(f"  no such file: {rel}"))
+                continue
+            text = read_text(target) or ""
+            history.append(f"### FILE: {rel}\n```\n{text[:20000]}\n```")
+            print(C.dim(f"  added {rel} ({len(text)} bytes)"))
+            continue
+        if line == "/write":
+            if not last_reply:
+                print(C.dim("  nothing proposed yet"))
+                continue
+            apply_blocks(root, last_reply, assume_yes=args.yes)
+            continue
+        if line.startswith("/run "):
+            cmd = line[5:].strip()
+            if not args.yes:
+                answer = input(C.yellow(f"  run: {cmd}  [y/N] ")).strip().lower()
+                if answer not in ("y", "yes"):
+                    print(C.dim("  skipped"))
+                    continue
+            print(C.dim(f"  $ {cmd}"))
+            subprocess.run(cmd, shell=True, cwd=root)
+            continue
+
+        history.append(line)
+        prompt = "\n\n".join(history[-12:])
+        print()
+        reply = generate(model, prompt, SYSTEM, stream=True)
+        last_reply = reply
+        history.append(reply)
+        print()
+
+
+# --------------------------------------------------------------------------
+
+def main(argv=None):
+    p = argparse.ArgumentParser(
+        prog="localcoder",
+        description="A coding assistant that runs entirely on this Mac.")
+    p.add_argument("--model", help="which Ollama model to use")
+    p.add_argument("--yes", action="store_true",
+                   help="write files and run commands without asking")
+    sub = p.add_subparsers(dest="command")
+
+    a = sub.add_parser("ask", help="ask a question about this folder")
+    a.add_argument("question")
+
+    e = sub.add_parser("edit", help="change one file")
+    e.add_argument("file")
+    e.add_argument("instruction")
+
+    t = sub.add_parser("test", help="run tests and fix what fails")
+    t.add_argument("--rounds", type=int, default=3,
+                   help="how many fix attempts (default 3)")
+
+    args = p.parse_args(argv)
+
+    if not ollama_up():
+        print(C.red(f"Ollama is not answering at {OLLAMA}"))
+        print(C.dim("  start it with:  ollama serve"))
+        print(C.dim("  or install it:  brew install ollama"))
+        return 1
+
+    if args.command == "ask":
+        return cmd_ask(args)
+    if args.command == "edit":
+        return cmd_edit(args)
+    if args.command == "test":
+        return cmd_test(args)
+    return cmd_chat(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
