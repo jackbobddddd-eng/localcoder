@@ -3,16 +3,36 @@
 > A coding assistant that runs entirely on your Mac. No account, no API key,
 > no internet after setup.
 
-One command installs it, one command runs it, and everything — the model, the
-chat, the history — stays on this machine.
+**Two ways to run it.** A normal Mac app you double-click, or a command line
+tool if you prefer a terminal. Same engine, same model, same promise.
+
+## The app
+
+Download `LocalCoder.dmg` from [Releases](../../releases), open it, drag
+**LocalCoder** onto Applications, and double-click it.
+
+Then it does everything itself:
+
+1. Checks this is an Apple Silicon Mac with enough memory
+2. Offers to install Ollama — one click, it asks for your password the way any
+   installer does
+3. Downloads the model once, with a progress bar (4.7 GB)
+4. Opens a chat window: **Choose Folder…**, type a question, read the answer
+5. If the answer contains files, **Save Files** writes them after showing you
+   exactly which ones
+
+No commands, no flags, no settings to find. If the first launch says macOS
+cannot verify the app, that is because it is signed ad-hoc rather than with a
+paid Apple developer certificate: right-click it, choose Open, then Open again.
+Once only.
+
+Build it yourself with `./make-app.sh` — needs nothing but the Xcode command
+line tools, and produces both the `.app` and the `.dmg`.
+
+## The command line tool
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/jackbobddddd-eng/localcoder/main/install.sh | sh
-```
-
-Then:
-
-```sh
 localcoder
 ```
 
